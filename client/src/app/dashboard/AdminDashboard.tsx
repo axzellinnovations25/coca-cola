@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
 import Image from "next/image";
 import { apiFetch } from "../../utils/api";
 import ProductManagement from "./admin/ProductManagement";
@@ -373,7 +372,6 @@ export default function AdminDashboard({
   user,
   handleLogout,
 }: AdminDashboardProps) {
-  const router = useRouter();
   const [currentSection, setCurrentSection] = useState(getInitialSection);
   const [hasHydrated, setHasHydrated] = useState(false);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
@@ -395,10 +393,8 @@ export default function AdminDashboard({
     if (!hasHydrated || typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
     params.set("section", currentSection);
-    router.replace(`${window.location.pathname}?${params.toString()}`, {
-      scroll: false,
-    });
-  }, [currentSection, router, hasHydrated]);
+    window.history.replaceState(null, "", `${window.location.pathname}?${params.toString()}${window.location.hash}`);
+  }, [currentSection, hasHydrated]);
 
   const [expandedSections, setExpandedSections] = useState<string[]>([]);
   const [productLogs, setProductLogs] = useState<Log[]>([]);

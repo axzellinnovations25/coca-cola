@@ -33,7 +33,7 @@ exports.handler = async (event, context) => {
     }
     
     // Construct the full URL
-    const fullUrl = `${backendUrl}${path}`;
+    const fullUrl = new URL(`${backendUrl}${path}`);
     
     // Prepare request options
     const requestOptions = {
@@ -51,12 +51,8 @@ exports.handler = async (event, context) => {
     }
 
     // Add query parameters if any
-    if (event.queryStringParameters && Object.keys(event.queryStringParameters).length > 0) {
-      const url = new URL(fullUrl);
-      Object.keys(event.queryStringParameters).forEach(key => {
-        url.searchParams.append(key, event.queryStringParameters[key]);
-      });
-      requestOptions.url = url.toString();
+    for (const [key, value] of Object.entries(event.queryStringParameters || {})) {
+      fullUrl.searchParams.append(key, value);
     }
     
     // Make the request to the backend using native fetch

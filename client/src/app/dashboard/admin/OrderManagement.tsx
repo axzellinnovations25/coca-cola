@@ -120,10 +120,31 @@ interface Product {
   unit_price: number;
 }
 
+const ORDER_LIST_PATH = '/api/marudham/orders/all';
+const ORDERS_PER_PAGE = 10;
+const EMPTY_SUMMARY = { count: 0, pending: 0, approved: 0, rejected: 0, value: 0 };
+
+function orderFilterParams(search: string, status: string, startDate: string, endDate: string) {
+  const params = new URLSearchParams();
+  if (search) params.set('search', search);
+  if (status !== 'all') params.set('status', status);
+  if (startDate) params.set('from', new Date(`${startDate}T00:00:00`).toISOString());
+  if (endDate) {
+    const end = new Date(`${endDate}T00:00:00`);
+    end.setDate(end.getDate() + 1);
+    params.set('until', end.toISOString());
+  }
+  return params;
+}
+
 export default function OrderManagement() {
   const [orders, setOrders] = useState<Order[]>([]);
+  const [summary, setSummary] = useState(EMPTY_SUMMARY);
+  const [overall, setOverall] = useState({ count: 0, value: 0 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [page, setPage] = useState(1);
@@ -179,7 +200,6 @@ export default function OrderManagement() {
   const [newProductQty, setNewProductQty] = useState(1);
   const [newProductFree, setNewProductFree] = useState(false);
   
-  const ORDERS_PER_PAGE = 10;
   const selectedOutOfDateValue = Object.entries(outOfDateQty).reduce((total, [key, qty]) => {
     const unitPrice = Number(key.split(':')[1]);
     const quantity = Number(qty);
@@ -198,34 +218,37 @@ export default function OrderManagement() {
   const isLegacyCreditOnly = Boolean(selectedOrder?.is_legacy) && (selectedOrder?.items?.length || 0) === 0;
 
   useEffect(() => {
-    fetchOrders();
-  }, [refreshTrigger]);
+    let active = true;
+    setLoading(true);
+    setError('');
 
-  // Auto-refresh after approval or rejection
-  useEffect(() => {
-    if (showSuccessNotification && (successMessage.includes('Order approved successfully') || successMessage.includes('Order rejected successfully'))) {
-      // Refresh the orders list after a short delay to show updated status
-      const timer = setTimeout(() => {
-        triggerRefresh();
-      }, 1000);
-      
-      return () => clearTimeout(timer);
-    }
-  }, [showSuccessNotification, successMessage]);
+    // Wait for a pause in typing before fetching a new result.
+    const timer = window.setTimeout(async () => {
+      try {
+        const params = orderFilterParams(search, statusFilter, startDate, endDate);
+        params.set('page', String(page));
+        const data = await apiFetch(`${ORDER_LIST_PATH}?${params}`, { cache: 'no-store' });
+        if (!active) return;
+        const lastPage = Math.max(1, Math.ceil(data.summary.count / ORDERS_PER_PAGE));
+        if (page > lastPage) {
+          setPage(lastPage);
+          return;
+        }
+        setOrders(data.orders);
+        setSummary(data.summary);
+        setOverall(data.overall);
+      } catch (err) {
+        if (active) setError(err instanceof Error ? err.message : 'Unable to load orders.');
+      } finally {
+        if (active) setLoading(false);
+      }
+    }, 200);
 
-  const fetchOrders = async () => {
-    try {
-      clearCache('/api/marudham/orders');
-      clearCache('/api/marudham/orders/all');
-      setLoading(true);
-      const data = await apiFetch('/api/marudham/orders/all');
-      setOrders(data.orders || []);
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [page, search, statusFilter, startDate, endDate, refreshTrigger]);
 
   const loadProducts = async () => {
     if (products.length > 0) return products;
@@ -298,10 +321,6 @@ export default function OrderManagement() {
         body: JSON.stringify(body)
       });
 
-      clearCache('/api/marudham/orders');
-      clearCache('/api/marudham/orders/all');
-      clearCache(`/api/marudham/orders/${editOrder.id}`);
-
       setEditOrder(null);
       setEditItems([]);
       setEditNotes('');
@@ -336,6 +355,7 @@ export default function OrderManagement() {
   };
 
   const triggerRefresh = () => {
+    clearCache('/api/marudham/orders');
     setRefreshTrigger(prev => prev + 1);
   };
 
@@ -351,9 +371,6 @@ export default function OrderManagement() {
         method: 'DELETE'
       });
 
-      clearCache('/api/marudham/orders');
-      clearCache('/api/marudham/orders/all');
-      clearCache(`/api/marudham/orders/${order.id}`);
       setOrders(previous => previous.filter(existing => existing.id !== order.id));
 
       if (selectedOrder?.id === order.id) {
@@ -476,10 +493,6 @@ export default function OrderManagement() {
         setShowSuccessNotification(true);
       }
       
-      // Clear cache so the latest status is fetched
-      clearCache('/api/marudham/orders');
-      clearCache('/api/marudham/orders/all');
-
       // Trigger refresh after rejection
       setOrders(prev =>
         prev.map(o =>
@@ -491,7 +504,7 @@ export default function OrderManagement() {
         prev && prev.id === orderId ? { ...prev, status: 'rejected', notes: rejectionReason } : prev
       );
       // Force a fresh fetch so the list reflects the new status without manual refresh
-      await fetchOrders();
+      triggerRefresh();
       setShowRejectionModal(false);
       setOrderToReject(null);
       setRejectionReason('');
@@ -809,73 +822,47 @@ export default function OrderManagement() {
     }
   };
 
-  // Filter orders
-  const filteredOrders = (orders || []).filter(order => {
-    const q = search.toLowerCase();
-    const matchesSearch = 
-      order.shop_name.toLowerCase().includes(q) ||
-      (order.invoice_number || '').toLowerCase().includes(q) ||
-      (order.sales_rep_first_name || '').toLowerCase().includes(q) ||
-      (order.sales_rep_last_name || '').toLowerCase().includes(q) ||
-      (order.sales_rep_email || '').toLowerCase().includes(q) ||
-      String(order.total).includes(q);
-    const matchesStatus = statusFilter === 'all' || order.status === statusFilter;
-    
-    // Date range filtering
-    let matchesDate = true;
-    if (startDate || endDate) {
-      const orderDate = new Date(order.created_at);
-      const orderDateOnly = new Date(orderDate.getFullYear(), orderDate.getMonth(), orderDate.getDate());
-      
-      if (startDate) {
-        const startDateObj = new Date(startDate);
-        if (orderDateOnly < startDateObj) {
-          matchesDate = false;
-        }
-      }
-      
-      if (endDate) {
-        const endDateObj = new Date(endDate);
-        if (orderDateOnly > endDateObj) {
-          matchesDate = false;
-        }
-      }
-    }
-    
-    return matchesSearch && matchesStatus && matchesDate;
-  });
-
-  // Pagination
-  const totalPages = Math.ceil(filteredOrders.length / ORDERS_PER_PAGE) || 1;
-  const paginatedOrders = filteredOrders.slice((page - 1) * ORDERS_PER_PAGE, page * ORDERS_PER_PAGE);
+  const totalPages = Math.max(1, Math.ceil(summary.count / ORDERS_PER_PAGE));
   const editTotal = editItems.reduce((sum, item) => sum + (item.unit_price * item.quantity), 0);
 
-  useEffect(() => { setPage(1); }, [search, statusFilter, startDate, endDate]);
+  const exportData = async () => {
+    setExporting(true);
+    setExportError('');
+    try {
+      const params = orderFilterParams(search, statusFilter, startDate, endDate);
+      params.set('exportAll', '1');
+      const { orders: exportOrders } = await apiFetch(`${ORDER_LIST_PATH}?${params}`, {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(25000)
+      });
+      const csvData = [
+        ['Date', 'Invoice Number', 'Shop', 'Sales Representative', 'Total', 'Status', 'Notes'],
+        ...(exportOrders as Omit<Order, 'item_count'>[]).map(order => [
+          new Date(order.created_at).toLocaleDateString(),
+          order.invoice_number || '',
+          order.shop_name,
+          `${order.sales_rep_first_name || ''} ${order.sales_rep_last_name || ''}`.trim() || order.sales_rep_email || 'N/A',
+          `${Number(order.total).toFixed(2)} LKR`,
+          getStatusText(order.status),
+          order.notes || ''
+        ])
+      ];
 
-  const exportData = () => {
-    const csvData = [
-      ['Date', 'Invoice Number', 'Shop', 'Sales Representative', 'Total', 'Status', 'Notes'],
-      ...(filteredOrders || []).map(order => [
-        new Date(order.created_at).toLocaleDateString(),
-        order.invoice_number || '',
-        order.shop_name,
-        `${order.sales_rep_first_name || ''} ${order.sales_rep_last_name || ''}`.trim() || order.sales_rep_email || 'N/A',
-        `${Number(order.total).toFixed(2)} LKR`,
-        getStatusText(order.status),
-        order.notes || ''
-      ])
-    ];
-    
-    const csv = csvData.map(row => row.map(cell => `"${cell}"`).join(',')).join('\n');
-    const blob = new Blob([csv], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'orders_management_report.csv';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+      const csv = csvData.map(row => row.map(cell => `"${cell.replaceAll('"', '""')}"`).join(',')).join('\n');
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'orders_management_report.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Unable to export orders.');
+    } finally {
+      setExporting(false);
+    }
   };
 
   const clearDateFilters = () => {
@@ -883,32 +870,6 @@ export default function OrderManagement() {
     setEndDate('');
     setPage(1);
   };
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center py-20">
-        <div className="flex items-center gap-3 text-gray-500">
-          <div className="w-5 h-5 border-2 border-violet-500 border-t-transparent rounded-full animate-spin" />
-          <span className="text-sm font-medium">Loading orders...</span>
-        </div>
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div className="flex items-center justify-center py-20">
-        <div className="text-center">
-          <div className="w-12 h-12 bg-red-100 rounded-full flex items-center justify-center mx-auto mb-3">
-            <svg className="w-6 h-6 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-            </svg>
-          </div>
-          <p className="text-red-600 font-medium text-sm">{error}</p>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="space-y-6">
@@ -949,50 +910,52 @@ export default function OrderManagement() {
         </div>
         <button
           onClick={exportData}
-          className="flex items-center gap-2 px-4 py-2 bg-white border border-gray-200 hover:bg-gray-50 text-gray-700 rounded-lg text-sm font-medium transition-colors shadow-sm"
+          disabled={loading || Boolean(error) || exporting}
+          className="flex items-center gap-2 px-4 py-2 bg-white border border-gray-200 hover:bg-gray-50 text-gray-700 rounded-lg text-sm font-medium transition-colors shadow-sm disabled:opacity-50"
         >
           <svg className="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
           </svg>
-          Export CSV
+          {exporting ? 'Exporting…' : 'Export CSV'}
         </button>
       </div>
+      {exportError && <p role="alert" className="text-sm text-red-600">{exportError}</p>}
 
       {/* Stat Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         {[
           {
             label: startDate || endDate ? 'Filtered Orders' : 'Total Orders',
-            value: filteredOrders?.length || 0,
-            sub: (startDate || endDate) ? `of ${orders?.length || 0} total` : null,
+            value: summary.count,
+            sub: (startDate || endDate) ? `of ${overall.count} total` : null,
             color: 'blue',
           },
           {
             label: 'Pending',
-            value: filteredOrders?.filter(o => o.status === 'pending').length || 0,
+            value: summary.pending,
             color: 'amber',
           },
           {
             label: 'Approved',
-            value: filteredOrders?.filter(o => o.status === 'approved').length || 0,
+            value: summary.approved,
             color: 'green',
           },
           {
             label: 'Rejected',
-            value: filteredOrders?.filter(o => o.status === 'rejected').length || 0,
+            value: summary.rejected,
             color: 'red',
           },
           {
             label: startDate || endDate ? 'Filtered Value' : 'Total Value',
-            value: `${(filteredOrders || []).reduce((s, o) => s + Number(o.total || 0), 0).toFixed(0)} LKR`,
-            sub: (startDate || endDate) ? `of ${(orders || []).reduce((s, o) => s + Number(o.total || 0), 0).toFixed(0)} LKR` : null,
+            value: `${summary.value.toFixed(0)} LKR`,
+            sub: (startDate || endDate) ? `of ${overall.value.toFixed(0)} LKR` : null,
             color: 'violet',
           },
         ].map(({ label, value, sub, color }) => (
           <div key={label} className={`bg-${color}-50 border border-${color}-100 rounded-xl p-4`}>
             <p className={`text-xs font-semibold text-${color}-600 uppercase tracking-wide mb-1`}>{label}</p>
-            <p className={`text-2xl font-bold text-${color}-800 leading-tight`}>{value}</p>
-            {sub && <p className={`text-xs text-${color}-500 mt-0.5`}>{sub}</p>}
+            <p className={`text-2xl font-bold text-${color}-800 leading-tight`}>{loading || error ? '—' : value}</p>
+            {sub && !loading && !error && <p className={`text-xs text-${color}-500 mt-0.5`}>{sub}</p>}
           </div>
         ))}
       </div>
@@ -1009,13 +972,13 @@ export default function OrderManagement() {
               type="text"
               placeholder="Search invoice, shop, rep, or amount..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => { setSearch(e.target.value); setPage(1); }}
               className="w-full pl-9 pr-4 py-2 border border-gray-200 rounded-lg text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-violet-300 focus:border-transparent"
             />
           </div>
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
             className="px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-700 bg-white focus:outline-none focus:ring-2 focus:ring-violet-300"
           >
             <option value="all">All Status</option>
@@ -1045,12 +1008,12 @@ export default function OrderManagement() {
             <div className="flex flex-col sm:flex-row gap-3 items-end">
               <div className="flex-1">
                 <label className="block text-xs font-semibold text-gray-600 mb-1.5 uppercase tracking-wide">From</label>
-                <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} max={endDate || undefined}
+                <input type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); setPage(1); }} max={endDate || undefined}
                   className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-violet-300" />
               </div>
               <div className="flex-1">
                 <label className="block text-xs font-semibold text-gray-600 mb-1.5 uppercase tracking-wide">To</label>
-                <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} min={startDate || undefined}
+                <input type="date" value={endDate} onChange={(e) => { setEndDate(e.target.value); setPage(1); }} min={startDate || undefined}
                   className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-violet-300" />
               </div>
               <div className="flex gap-2">
@@ -1063,14 +1026,23 @@ export default function OrderManagement() {
                 {startDate && `From ${new Date(startDate).toLocaleDateString()}`}
                 {startDate && endDate && ' · '}
                 {endDate && `To ${new Date(endDate).toLocaleDateString()}`}
-                {' · '}<span className="font-semibold text-violet-600">{filteredOrders.length} orders</span>
+                {!loading && !error && <> {' · '}<span className="font-semibold text-violet-600">{summary.count} orders</span></>}
               </p>
             )}
           </div>
         )}
 
         {/* Table */}
-        <div className="overflow-x-auto">
+        {loading && <p role="status" className="py-12 text-center text-sm text-gray-500">Loading orders…</p>}
+        {!loading && error && (
+          <div className="py-12 text-center">
+            <p role="alert" className="text-sm font-medium text-red-600">{error}</p>
+            <button type="button" onClick={triggerRefresh} className="mt-3 rounded-lg border border-gray-200 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">
+              Try again
+            </button>
+          </div>
+        )}
+        {!loading && !error && <div className="overflow-x-auto">
           <table className="min-w-full">
             <thead>
               <tr className="border-b border-gray-100">
@@ -1084,7 +1056,7 @@ export default function OrderManagement() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-50">
-              {(paginatedOrders || []).map((order, orderIndex) => (
+              {orders.map((order, orderIndex) => (
                 <tr key={`${order.id}-${orderIndex}`} className={`group transition-colors ${
                   lastApprovedOrderId === order.id && order.status === 'approved'
                     ? 'bg-green-50'
@@ -1160,10 +1132,10 @@ export default function OrderManagement() {
               ))}
             </tbody>
           </table>
-        </div>
+        </div>}
 
         {/* Empty State */}
-        {(filteredOrders || []).length === 0 && (
+        {!loading && !error && orders.length === 0 && (
           <div className="flex flex-col items-center justify-center py-16">
             <div className="w-14 h-14 bg-gray-100 rounded-full flex items-center justify-center mb-4">
               <svg className="w-6 h-6 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1176,10 +1148,10 @@ export default function OrderManagement() {
         )}
 
         {/* Pagination */}
-        {totalPages > 1 && (
+        {!loading && !error && totalPages > 1 && (
           <div className="flex justify-between items-center px-5 py-4 border-t border-gray-100">
             <p className="text-xs text-gray-500">
-              Showing <span className="font-semibold text-gray-700">{page * ORDERS_PER_PAGE - ORDERS_PER_PAGE + 1}–{Math.min(page * ORDERS_PER_PAGE, (filteredOrders || []).length)}</span> of <span className="font-semibold text-gray-700">{(filteredOrders || []).length}</span> orders
+              Showing <span className="font-semibold text-gray-700">{(page - 1) * ORDERS_PER_PAGE + 1}–{(page - 1) * ORDERS_PER_PAGE + orders.length}</span> of <span className="font-semibold text-gray-700">{summary.count}</span> orders
             </p>
             <div className="flex items-center gap-1">
               <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page === 1}

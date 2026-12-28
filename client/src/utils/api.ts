@@ -177,10 +177,10 @@ export async function apiFetchBlob(path: string, options: RequestInit = {}) {
 // Legacy apiFetch function for backward compatibility
 export async function apiFetch(path: string, options: RequestInit = {}) {
   const method = options.method || 'GET';
-  const isGetRequest = method === 'GET';
+  const useCache = method === 'GET' && options.cache !== 'no-store';
   
   // Check cache for GET requests
-  if (isGetRequest) {
+  if (useCache) {
     const cacheKey = getCacheKey(path, options);
     const cached = cache.get(cacheKey);
     
@@ -259,7 +259,7 @@ export async function apiFetch(path: string, options: RequestInit = {}) {
     const data = await res.json();
     
     // Cache successful GET responses
-    if (isGetRequest) {
+    if (useCache) {
       const cacheKey = getCacheKey(path, options);
       cache.set(cacheKey, {
         data,

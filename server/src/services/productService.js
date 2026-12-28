@@ -1141,22 +1141,113 @@ async function listOrders(sales_rep_id) {
   }));
 }
 
-// New function for admin to list all orders
+const ADMIN_ORDER_COLUMNS = `
+  o.id, o.shop_id, COALESCE(s.name, '') as shop_name, o.created_at, o.total, o.status, o.notes,
+  CASE
+    WHEN o.request_fingerprint LIKE 'legacy:%' THEN NULLIF(SUBSTRING(o.request_fingerprint FROM 8), '')
+    ELSE NULL
+  END as invoice_number,
+  u.first_name as sales_rep_first_name, u.last_name as sales_rep_last_name, u.email as sales_rep_email
+`;
+
+const ADMIN_ORDER_JOINS = `
+  FROM orders o
+  LEFT JOIN shops s ON o.shop_id = s.id
+  LEFT JOIN users u ON o.sales_rep_id = u.id
+`;
+
 async function listAllOrders() {
   const result = await pool.query(`
-    SELECT o.id, o.shop_id, s.name as shop_name, o.created_at, o.total, o.status, o.notes,
-      CASE
-        WHEN o.request_fingerprint LIKE 'legacy:%' THEN NULLIF(SUBSTRING(o.request_fingerprint FROM 8), '')
-        ELSE NULL
-      END as invoice_number,
-      u.first_name as sales_rep_first_name, u.last_name as sales_rep_last_name, u.email as sales_rep_email,
+    SELECT ${ADMIN_ORDER_COLUMNS},
       (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) as item_count
-    FROM orders o
-    LEFT JOIN shops s ON o.shop_id = s.id
-    LEFT JOIN users u ON o.sales_rep_id = u.id
+    ${ADMIN_ORDER_JOINS}
     ORDER BY o.created_at DESC
   `);
   return result.rows;
+}
+
+async function listFilteredOrders({ search, status, from, until, page, pageSize, exportAll }) {
+  const filters = [];
+  const params = [];
+  if (status) {
+    params.push(status);
+    filters.push(`o.status = $${params.length}`);
+  }
+  if (from) {
+    params.push(from);
+    filters.push(`o.created_at >= $${params.length}`);
+  }
+  if (until) {
+    params.push(until);
+    filters.push(`o.created_at < $${params.length}`);
+  }
+  const orderSource = `
+    SELECT ${ADMIN_ORDER_COLUMNS}
+    ${ADMIN_ORDER_JOINS}
+    ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''}
+  `;
+  let filteredOrders = orderSource;
+  if (search) {
+    params.push(search);
+    const term = `LOWER($${params.length})`;
+    filteredOrders = `
+      SELECT *
+      FROM (${orderSource}) orders
+      WHERE STRPOS(LOWER(shop_name), ${term}) > 0
+        OR STRPOS(LOWER(invoice_number), ${term}) > 0
+        OR STRPOS(LOWER(sales_rep_first_name), ${term}) > 0
+        OR STRPOS(LOWER(sales_rep_last_name), ${term}) > 0
+        OR STRPOS(LOWER(sales_rep_email), ${term}) > 0
+        OR STRPOS(total::text, ${term}) > 0
+    `;
+  }
+
+  if (exportAll) {
+    const result = await pool.query(`${filteredOrders} ORDER BY created_at DESC, id DESC`, params);
+    return { orders: result.rows };
+  }
+
+  const limit = params.push(pageSize);
+  const offset = params.push((page - 1) * pageSize);
+  const overallSummary = from || until ? `
+    CROSS JOIN (SELECT COUNT(*) AS all_count, COALESCE(SUM(total), 0) AS all_value FROM orders) overall
+  ` : '';
+  const result = await pool.query(`
+    WITH filtered AS (${filteredOrders}),
+    summary AS (
+      SELECT COUNT(*) AS count, COALESCE(SUM(total), 0) AS value,
+        COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+        COUNT(*) FILTER (WHERE status = 'approved') AS approved,
+        COUNT(*) FILTER (WHERE status = 'rejected') AS rejected
+      FROM filtered
+    ),
+    page_orders AS (
+      SELECT *
+      FROM filtered
+      ORDER BY created_at DESC, id DESC
+      LIMIT $${limit} OFFSET $${offset}
+    )
+    SELECT page_orders.*, row_to_json(summary) AS summary
+      ${overallSummary ? ', overall.all_count, overall.all_value' : ''}
+    FROM summary
+    ${overallSummary}
+    LEFT JOIN LATERAL (
+      SELECT page_orders.*,
+        (SELECT COUNT(*) FROM order_items WHERE order_id = page_orders.id) AS item_count
+      FROM page_orders
+    ) page_orders ON true
+    ORDER BY page_orders.created_at DESC, page_orders.id DESC
+  `, params);
+
+  const { summary, all_count, all_value } = result.rows[0];
+  const orders = result.rows.flatMap(({ summary, all_count, all_value, ...order }) => (
+    order.id ? [order] : []
+  ));
+  return {
+    orders,
+    summary,
+    overall: { count: Number(all_count ?? summary.count), value: Number(all_value ?? summary.value) }
+  };
 }
 
 // New function to approve an order
@@ -3129,6 +3220,7 @@ module.exports.recordReturn = recordReturn;
 module.exports.resolveCustomerCredit = resolveCustomerCredit;
 module.exports.getSalesRepresentativesWithStats = getSalesRepresentativesWithStats; 
 module.exports.listAllOrders = listAllOrders;
+module.exports.listFilteredOrders = listFilteredOrders;
 module.exports.approveOrder = approveOrder; 
 module.exports.rejectOrder = rejectOrder;
 module.exports.updatePendingOrderForSalesRep = updatePendingOrderForSalesRep;

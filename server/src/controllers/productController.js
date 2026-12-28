@@ -196,6 +196,22 @@ exports.listOrders = async (req, res) => {
 // New controller for admin to list all orders
 exports.listAllOrders = async (req, res) => {
   try {
+    const { page, search, status, from, until, exportAll } = req.query;
+    if (page !== undefined || exportAll === '1') {
+      const pageNumber = Number(page ?? 1);
+      const pageSize = 10;
+      if (!Number.isSafeInteger(pageNumber) || pageNumber < 1 || !Number.isSafeInteger((pageNumber - 1) * pageSize)) {
+        return res.status(400).json({ error: 'Invalid order page.' });
+      }
+      if ([search, status, from, until].some(value => value !== undefined && typeof value !== 'string')
+        || [from, until].some(value => value && !Number.isFinite(Date.parse(value)))) {
+        return res.status(400).json({ error: 'Invalid order filters.' });
+      }
+      const result = await shopService.listFilteredOrders({
+        search, status, from, until, page: pageNumber, pageSize, exportAll: exportAll === '1'
+      });
+      return res.json(result);
+    }
     const orders = await shopService.listAllOrders();
     res.json({ orders });
   } catch (error) {
