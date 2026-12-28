@@ -1210,12 +1210,12 @@ async function listFilteredOrders({ search, status, from, until, page, pageSize,
   const limit = params.push(pageSize);
   const offset = params.push((page - 1) * pageSize);
   const overallSummary = from || until ? `
-    CROSS JOIN (SELECT COUNT(*) AS all_count, COALESCE(SUM(total), 0) AS all_value FROM orders) overall
+    CROSS JOIN (SELECT COUNT(*) AS all_count, COALESCE(SUM(total::numeric), 0) AS all_value FROM orders) overall
   ` : '';
   const result = await pool.query(`
     WITH filtered AS (${filteredOrders}),
     summary AS (
-      SELECT COUNT(*) AS count, COALESCE(SUM(total), 0) AS value,
+      SELECT COUNT(*) AS count, COALESCE(SUM(total::numeric), 0) AS value,
         COUNT(*) FILTER (WHERE status = 'pending') AS pending,
         COUNT(*) FILTER (WHERE status = 'approved') AS approved,
         COUNT(*) FILTER (WHERE status = 'rejected') AS rejected
